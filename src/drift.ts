@@ -84,10 +84,10 @@ export function contentAtHead(cfg: Config, repoRelative: string): string | null 
 }
 
 /** Body text with whitespace collapsed, so formatting alone is not a change. */
-function bodyFingerprint(code: string, anchor: Anchor): string | null {
+function bodyFingerprint(source: Buffer, anchor: Anchor): string | null {
   const span = anchor.bodySpan;
   if (!span) return null;
-  return code.slice(span.startByte ?? 0, span.endByte ?? 0).replace(/\s+/g, " ").trim();
+  return source.toString("utf8", span.startByte ?? 0, span.endByte ?? 0).replace(/\s+/g, " ").trim();
 }
 
 export interface RenameGuess {
@@ -115,19 +115,20 @@ export function inferRename(
     ?? oldAnchors.find((a) => a.name === wanted.split(".").pop());
   if (previous === undefined) return null;
 
-  const previousBody = bodyFingerprint(before, previous);
+  const previousBody = bodyFingerprint(Buffer.from(before), previous);
   if (previousBody === null || previousBody === "") return null;
 
   const stillPresent = new Set(newAnchors.map((a) => a.fullName));
   if (stillPresent.has(previous.fullName)) return null;
 
+  const source = Buffer.from(after);
   let best: RenameGuess | null = null;
   for (const candidate of newAnchors) {
     if (candidate.kind !== previous.kind) continue;
     // A name that was already there before cannot be where this one went.
     if (oldAnchors.some((a) => a.fullName === candidate.fullName)) continue;
 
-    const body = bodyFingerprint(after, candidate);
+    const body = bodyFingerprint(source, candidate);
     if (body === null) continue;
 
     const confidence = similarity(previousBody, body);

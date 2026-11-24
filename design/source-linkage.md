@@ -33,7 +33,7 @@ Which kinds are addressable is a policy:
 
 | Policy | Default | Meaning |
 |---|---|---|
-| `anchorKinds` | `Function, Method, Class, Struct, Interface, Enum, Trait` | kinds that become anchors |
+| `anchorKinds` | `Function, Method, Class, Struct, Interface, Enum, Trait, Theorem, Lemma, Definition` | kinds that become anchors |
 | — | `Chunk` | markdown chunks are anchors regardless of policy (§2.2) |
 | `transparentKinds` | `Impl, Module, Namespace` | kinds whose children pass through to the parent level |
 
@@ -60,11 +60,26 @@ address resolving to several anchors is a hard error `source/ambiguous-anchor`
   derived from a dedicated adapter: assignment forms (`f <-`, `f =`),
   `R6Class("name")`, `new_class("name")`; identifiers on the left of an
   assignment only.
+- **Lean** (`.lean`) — named `theorem`, `lemma`, `def`, `abbrev`, and `opaque`
+  declarations become anchors. Names include the enclosing namespaces, for
+  example `src:Arithmetic.lean#Proof.Arithmetic.add_zero_demo`. Sections affect
+  local scope and leave the declaration’s qualified name unchanged. In a
+  multiline `:= by` body, Loom writes `--` comments before the first tactic
+  and after any existing leading comments. Term bodies and inline proofs can
+  be linked from a document. Anonymous `example` commands lack anchor names.
+- **Julia** (`.jl`) — named long-form `function … end` declarations become
+  anchors. Module scopes qualify names, and overloaded methods use their
+  written positional parameter types, for example `src:Example.jl#Demo.Δ(Int)`.
+  Loom writes `#` comments in the function body.
 - Overload resolution by parameter type list: normalisation reduces dotted
   type paths to the last segment and strips whitespace; generics are kept
   (they reify in C#, for instance).
 
 A language the pack does not know produces `source/unsupported-language`.
+
+Tree-sitter offsets count UTF-8 bytes. Loom uses byte offsets to extract
+source text and to insert or remove reverse-link comments, including in files
+with Unicode identifiers, types, or prose before the anchor.
 
 ## 3. Discovery
 

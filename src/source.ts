@@ -19,7 +19,7 @@ export interface AnchorPolicy {
 }
 
 export const DEFAULT_ANCHOR_POLICY: AnchorPolicy = {
-  anchorKinds: ["Function", "Method", "Class", "Struct", "Interface", "Enum", "Trait"],
+  anchorKinds: ["Function", "Method", "Class", "Struct", "Interface", "Enum", "Trait", "Theorem", "Lemma", "Definition"],
   transparentKinds: ["Impl", "Module", "Namespace"],
 };
 
@@ -43,6 +43,7 @@ export interface ReverseLink {
   relation: string;
   target: string;
   line: number;
+  commentSpan?: Span;
   enclosingSymbol?: string;
 }
 
@@ -91,6 +92,18 @@ function spanOf(node: TsNode): Span {
   };
 }
 
+function nodeText(source: Buffer, node: TsNode): string {
+  return source.toString("utf8", node.startByte(), node.endByte());
+}
+
+function namedChildOfKind(node: TsNode, kind: string): TsNode | undefined {
+  for (let i = 0; i < node.namedChildCount(); i++) {
+    const child = node.namedChild(i);
+    if (child?.kind() === kind) return child;
+  }
+  return undefined;
+}
+
 function walkNodes(node: TsNode, visit: (n: TsNode) => void): void {
   visit(node);
   for (let i = 0; i < node.childCount(); i++) {
@@ -114,15 +127,15 @@ function normaliseType(text: string): string {
   });
 }
 
-function typeOfParameter(node: TsNode, code: string): string {
+function typeOfParameter(node: TsNode, source: Buffer): string {
   const field = node.childByFieldName("type");
-  if (field) return normaliseType(code.slice(field.startByte(), field.endByte()));
+  if (field) return normaliseType(nodeText(source, field));
 
   // Varargs carry the type as a child rather than in a `type` field.
   for (let i = 0; i < node.namedChildCount(); i++) {
     const child = node.namedChild(i);
     if (child && /type/.test(child.kind())) {
-      const base = normaliseType(code.slice(child.startByte(), child.endByte()));
+      const base = normaliseType(nodeText(source, child));
       return /spread|variadic|rest/.test(node.kind()) ? `${base}[]` : base;
     }
   }
@@ -137,7 +150,7 @@ const PARAMETER_CONTAINER = /^(formal_parameters|parameter_list|parameters)$/;
  * single walk so that qualifying an overload costs one pass, not one per
  * anchor.
  */
-function collectParameters(root: TsNode, code: string): Map<string, string[]> {
+function collectParameters(root: TsNode, source: Buffer): Map<string, string[]> {
   const bySpan = new Map<string, string[]>();
 
   walkNodes(root, (node) => {
@@ -155,7 +168,7 @@ function collectParameters(root: TsNode, code: string): Map<string, string[]> {
     for (let i = 0; i < container.namedChildCount(); i++) {
       const parameter = container.namedChild(i);
       if (!parameter || /comment/.test(parameter.kind())) continue;
-      types.push(typeOfParameter(parameter, code));
+      types.push(typeOfParameter(parameter, source));
     }
     bySpan.set(`${node.startByte()}:${node.endByte()}`, types);
   });
@@ -212,7 +225,8 @@ function fromStructure(
 function fromR(code: string, out: Anchor[]): void {
   const root = parse(code, "r");
   if (!root) return;
-  const text = (n: TsNode) => code.slice(n.startByte(), n.endByte());
+  const source = Buffer.from(code);
+  const text = (n: TsNode) => nodeText(source, n);
 
   const bodyOf = (fn: TsNode): Span | undefined => {
     for (let i = 0; i < fn.namedChildCount(); i++) {
@@ -282,6 +296,140 @@ function fromR(code: string, out: Anchor[]): void {
   walk(root, "");
 }
 
+const LEAN_DECLARATION_KINDS: ReadonlyMap<string, string> = new Map([
+  ["theorem", "Theorem"], ["lemma", "Lemma"],
+  ["def", "Definition"], ["abbrev", "Definition"], ["opaque", "Definition"],
+]);
+
+/** The Lean grammar emits scope commands and declarations as siblings. */
+function fromLean(root: TsNode, source: Buffer, policy: AnchorPolicy): Anchor[] {
+  const anchors: Anchor[] = [];
+  const scopes: string[] = [];
+  for (let i = 0; i < root.namedChildCount(); i++) {
+    const command = root.namedChild(i);
+    if (!command) continue;
+    switch (command.kind()) {
+      case "namespace": {
+        const name = command.childByFieldName("name");
+        scopes.push(name ? nodeText(source, name) : "");
+        break;
+      }
+      case "section":
+      case "mutual":
+        scopes.push("");
+        break;
+      case "end":
+        scopes.pop();
+        break;
+      case "declaration": {
+        for (let j = 0; j < command.namedChildCount(); j++) {
+          const declaration = command.namedChild(j);
+          if (!declaration) continue;
+          const keyword = declaration.child(0)?.kind();
+          const kind = LEAN_DECLARATION_KINDS.get(keyword ?? "");
+          const identifier = declaration.childByFieldName("name");
+          if (kind === undefined || !policy.anchorKinds.includes(kind) || !identifier) continue;
+
+          const declaredName = nodeText(source, identifier);
+          const fullName = declaredName.startsWith("_root_.")
+            ? declaredName.slice("_root_.".length)
+            : [...scopes.filter(Boolean), declaredName].join(".");
+          const name = fullName.match(/(?:«[^»]*»|[^.]+)$/)?.[0] ?? fullName;
+          const body = leanProofBody(declaration);
+          anchors.push({
+            name, fullName, kind,
+            line: declaration.startPosition().row + 1,
+            span: spanOf(command),
+            ...(body === undefined ? {} : { bodySpan: spanOf(body) }),
+          });
+        }
+        break;
+      }
+    }
+  }
+  return anchors;
+}
+
+/** Only a multiline tactic body supplies an existing indentation point. */
+function leanProofBody(declaration: TsNode): TsNode | undefined {
+  const assignment = declaration.childByFieldName("body");
+  if (assignment?.kind() !== ":=") return undefined;
+  for (let i = 0; i < declaration.namedChildCount(); i++) {
+    const child = declaration.namedChild(i);
+    if (child?.kind() !== "by" || child.startByte() < assignment.endByte()) continue;
+    for (let j = 0; j < child.namedChildCount(); j++) {
+      const tactic = child.namedChild(j);
+      if (!tactic || /comment/.test(tactic.kind())) continue;
+      return tactic.startPosition().row > child.startPosition().row ? child : undefined;
+    }
+  }
+  return undefined;
+}
+
+function juliaParameters(args: TsNode, source: Buffer): string[] {
+  let keywordStart = args.endByte();
+  for (let i = 0; i < args.childCount(); i++) {
+    const child = args.child(i);
+    if (child?.kind() === ";") {
+      keywordStart = child.startByte();
+      break;
+    }
+  }
+  const params: string[] = [];
+  for (let i = 0; i < args.namedChildCount(); i++) {
+    let arg = args.namedChild(i);
+    if (!arg || /comment/.test(arg.kind()) || arg.startByte() >= keywordStart) continue;
+    if (arg.kind() === "assignment") arg = arg.namedChild(0);
+    const splat = arg?.kind() === "splat_expression";
+    if (splat) arg = arg?.namedChild(0) ?? null;
+    const type = arg?.kind() === "typed_expression" || arg?.kind() === "unary_typed_expression"
+      ? arg.namedChild(arg.namedChildCount() - 1)
+      : null;
+    const text = type === null ? "_" : normaliseType(nodeText(source, type));
+    params.push(splat ? `${text}...` : text);
+  }
+  return params;
+}
+
+/** Julia's structure records can omit names, bodies and nested functions. */
+function fromJulia(root: TsNode, source: Buffer): Anchor[] {
+  const anchors: Anchor[] = [];
+  const walk = (node: TsNode, prefix: string): void => {
+    if (node.kind() === "module_definition") {
+      const name = node.childByFieldName("name");
+      if (name) prefix += nodeText(source, name) + ".";
+    }
+    if (node.kind() === "function_definition") {
+      let signature = namedChildOfKind(node, "signature")?.namedChild(0);
+      while (signature?.kind() === "where_expression" || signature?.kind() === "typed_expression") {
+        signature = signature.namedChild(0);
+      }
+      const nameNode = signature?.kind() === "call_expression" ? signature.namedChild(0) : null;
+      const args = signature && namedChildOfKind(signature, "argument_list");
+      if (nameNode && args && /^(identifier|field_expression|operator)$/.test(nameNode.kind())) {
+        const declaredName = nodeText(source, nameNode);
+        const name = declaredName.split(".").at(-1) || declaredName;
+        const fullName = declaredName.includes(".") ? declaredName : prefix + name;
+        const body = namedChildOfKind(node, "block");
+        anchors.push({
+          name, fullName, kind: "Function",
+          line: node.startPosition().row + 1,
+          span: spanOf(node),
+          params: juliaParameters(args, source),
+          ...(body === undefined ? {} : { bodySpan: spanOf(body) }),
+        });
+        prefix = fullName + ".";
+      }
+    }
+    for (let i = 0; i < node.namedChildCount(); i++) {
+      const child = node.namedChild(i);
+      if (child) walk(child, prefix);
+    }
+  };
+  walk(root, "");
+  return anchors;
+}
+
 /** Line-comment token for the language a chunk is written in. */
 function chunkCommentToken(language: string): string {
   return /^(r|python|py|julia|bash|sh|yaml|ruby|perl)$/i.test(language) ? "#"
@@ -298,6 +446,7 @@ function chunkCommentToken(language: string): string {
 function fromMarkdown(code: string, out: Anchor[]): void {
   const root = parse(code, "markdown");
   if (!root) return;
+  const source = Buffer.from(code);
 
   walkNodes(root, (node) => {
     if (node.kind() !== "fenced_code_block") return;
@@ -314,11 +463,11 @@ function fromMarkdown(code: string, out: Anchor[]): void {
 
     // `{r setup, echo=FALSE}` — only a braced info string is a chunk; a plain
     // ```r block is prose illustration, not code the document runs.
-    const braced = /^\{([^}]*)\}$/.exec(code.slice(info.startByte(), info.endByte()).trim());
+    const braced = /^\{([^}]*)\}$/.exec(nodeText(source, info).trim());
     if (braced === null) return;
     const [language = "", inlineLabel] = braced[1]!.trim().split(/[\s,]+/);
 
-    const text = code.slice(body.startByte(), body.endByte());
+    const text = nodeText(source, body);
     const pipe = /^\s*#\|\s*label\s*:\s*(\S+)\s*$/m.exec(text);
     const label = pipe?.[1] ?? (inlineLabel !== undefined && !inlineLabel.includes("=") ? inlineLabel : undefined);
     if (label === undefined) return;
@@ -345,6 +494,10 @@ export function extractAnchors(
     fromMarkdown(code, anchors);
     return anchors;
   }
+  if (language === "lean") {
+    const root = parse(code, language);
+    return root ? fromLean(root, Buffer.from(code), policy) : [];
+  }
   if (language === "r") {
     fromR(code, anchors);
   } else {
@@ -354,7 +507,14 @@ export function extractAnchors(
 
   const root = parse(code, language);
   if (root) {
-    const bySpan = collectParameters(root, code);
+    const source = Buffer.from(code);
+    if (language === "julia" && policy.anchorKinds.includes("Function")) {
+      const functions = fromJulia(root, source);
+      const starts = new Set(functions.map((anchor) => anchor.span.startByte));
+      return [...anchors.filter((anchor) => anchor.kind !== "Function" || !starts.has(anchor.span.startByte)), ...functions]
+        .sort((a, b) => (a.span.startByte ?? 0) - (b.span.startByte ?? 0));
+    }
+    const bySpan = collectParameters(root, source);
     for (const anchor of anchors) {
       const params = bySpan.get(`${anchor.span.startByte}:${anchor.span.endByte}`);
       if (params !== undefined) anchor.params = params;
@@ -375,6 +535,15 @@ export function qualifiedName(anchor: Anchor): string {
   return anchor.params === undefined
     ? anchor.fullName
     : `${anchor.fullName}(${anchor.params.join(",")})`;
+}
+
+/** Stable identities for discovery and reverse links, including overloads. */
+export function anchorAddresses(anchors: Anchor[]): Map<Anchor, string> {
+  const counts = new Map<string, number>();
+  for (const { fullName } of anchors) counts.set(fullName, (counts.get(fullName) ?? 0) + 1);
+  return new Map(anchors.map((anchor) => [
+    anchor, counts.get(anchor.fullName) === 1 ? anchor.fullName : qualifiedName(anchor),
+  ]));
 }
 
 function splitSpec(spec: string): { path: string; params: string[] | null } {
@@ -479,6 +648,7 @@ export function extractReverseLinks(
 
   const result = pack.process(code, { language, comments: true });
   const links: ReverseLink[] = [];
+  const addresses = anchorAddresses(anchors);
 
   for (const comment of result.comments ?? []) {
     if (!comment.text || !comment.span) continue;
@@ -490,8 +660,9 @@ export function extractReverseLinks(
       relation: match[1]!,
       target: match[2]!,
       line: (comment.span.startLine ?? 0) + 1,
+      commentSpan: comment.span,
     };
-    if (enclosing) link.enclosingSymbol = enclosing.fullName;
+    if (enclosing) link.enclosingSymbol = addresses.get(enclosing);
     links.push(link);
   }
 
@@ -500,23 +671,23 @@ export function extractReverseLinks(
 
 function reverseLinksInChunks(code: string, anchors: Anchor[]): ReverseLink[] {
   const links: ReverseLink[] = [];
-  const lineOf = (offset: number) => code.slice(0, offset).split("\n").length;
+  const source = Buffer.from(code);
 
   for (const anchor of anchors) {
     const start = anchor.bodySpan?.startByte;
     if (start === undefined) continue;
-    let offset = start;
-    for (const line of code.slice(start, anchor.bodySpan?.endByte ?? start).split("\n")) {
+    let lineNumber = (anchor.bodySpan?.startLine ?? 0) + 1;
+    for (const line of source.toString("utf8", start, anchor.bodySpan?.endByte ?? start).split("\n")) {
       const match = REVERSE_LINK_RE.exec(line);
       if (match) {
         links.push({
           relation: match[1]!,
           target: match[2]!,
-          line: lineOf(offset),
+          line: lineNumber,
           enclosingSymbol: anchor.fullName,
         });
       }
-      offset += line.length + 1;
+      lineNumber++;
     }
   }
 

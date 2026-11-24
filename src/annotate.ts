@@ -5,7 +5,8 @@ import { classRoot, type ClassRoots } from "./path-resolution.ts";
 import {
   type Anchor,
   type AnchorPolicy,
-  attributeComment,
+  type ReverseLink,
+  anchorAddresses,
   detectLang,
   extractAnchors,
   extractReverseLinks,
@@ -33,6 +34,8 @@ const COMMENT_TOKEN: Record<string, string> = {
   sql: "--",
   lua: "--",
   haskell: "--",
+  lean: "--",
+  julia: "#",
 };
 
 export function commentToken(language: string): string {
@@ -100,9 +103,9 @@ function countErrors(node: TsNode): number {
   return count;
 }
 
-function indentAt(code: string, offset: number): string {
-  const lineStart = code.lastIndexOf("\n", offset - 1) + 1;
-  const match = /^[ \t]*/.exec(code.slice(lineStart, offset));
+function indentAt(source: Buffer, offset: number): string {
+  const lineStart = offset === 0 ? 0 : source.lastIndexOf(0x0a, offset - 1) + 1;
+  const match = /^[ \t]*/.exec(source.toString("utf8", lineStart, offset));
   return match ? match[0] : "";
 }
 
@@ -113,7 +116,7 @@ function indentAt(code: string, offset: number): string {
  * languages but at the first statement in Python.
  */
 function insertionPoint(
-  code: string,
+  source: Buffer,
   root: TsNode,
   anchor: Anchor,
 ): { offset: number; indent: string } | null {
@@ -130,13 +133,13 @@ function insertionPoint(
   for (let i = 0; i < body.namedChildCount(); i++) {
     const child = body.namedChild(i);
     if (!child || /comment/.test(child.kind())) continue;
-    return { offset: child.startByte(), indent: indentAt(code, child.startByte()) };
+    return { offset: child.startByte(), indent: indentAt(source, child.startByte()) };
   }
 
   // An empty block: insert just after its opening delimiter.
   const first = body.child(0);
   const offset = first && first.childCount() === 0 ? first.endByte() : body.startByte();
-  return { offset, indent: `${indentAt(code, body.startByte())}  ` };
+  return { offset, indent: `${indentAt(source, body.startByte())}  ` };
 }
 
 export interface AnnotationRequest {
@@ -167,7 +170,9 @@ export function planAnnotations(
 ): PlannedAnnotation {
   const diagnostics: Diagnostic[] = [];
   const edits: SourceEdit[] = [];
-  const parsed = new Map<string, { code: string; root: TsNode; anchors: Anchor[]; language: string }>();
+  const parsed = new Map<string, {
+    code: string; source: Buffer; root: TsNode; anchors: Anchor[]; addresses: Map<Anchor, string>; language: string;
+  }>();
 
   for (const request of requests) {
     const uri = parseUri(request.from);
@@ -199,7 +204,8 @@ export function planAnnotations(
         }));
         continue;
       }
-      file = { code, root: tree, anchors: extractAnchors(code, language, policy), language };
+      const anchors = extractAnchors(code, language, policy);
+      file = { code, source: Buffer.from(code), root: tree, anchors, addresses: anchorAddresses(anchors), language };
       parsed.set(repoRelative, file);
     }
 
@@ -242,16 +248,17 @@ export function planAnnotations(
 
     const token = anchor?.commentToken ?? commentToken(file.language);
     const comment = `${token} ${request.relation}: ${request.to}`;
+    const address = anchor === undefined ? null : file.addresses.get(anchor) ?? anchor.fullName;
 
     // Is an equivalent link already present on this anchor?
     const existing = extractReverseLinks(file.code, file.language, policy).find(
       (l) => l.relation === request.relation && l.target === request.to
-        && (l.enclosingSymbol ?? null) === (anchor?.fullName ?? null),
+        && (l.enclosingSymbol ?? null) === address,
     );
 
     if (request.remove) {
       if (existing === undefined) continue;
-      const span = findCommentSpan(file.code, existing.line);
+      const span = removalSpan(file.source, existing);
       if (span) {
         edits.push({
           path: repoRelative,
@@ -259,7 +266,7 @@ export function planAnnotations(
           removeBytes: span.length,
           text: "",
           order: comment,
-          anchor: anchor?.fullName ?? null,
+          anchor: address,
           relation: request.relation,
           target: request.to,
           language: file.language,
@@ -283,7 +290,7 @@ export function planAnnotations(
     if (anchor === undefined) {
       // File-level: after the leading comment block, which is the same rule
       // with the file as the enclosing element.
-      const point = fileInsertionPoint(file.code, file.root);
+      const point = fileInsertionPoint(file.source, file.root);
       edits.push({
         path: repoRelative,
         offset: point.offset,
@@ -297,7 +304,7 @@ export function planAnnotations(
       continue;
     }
 
-    const point = insertionPoint(file.code, file.root, anchor);
+    const point = insertionPoint(file.source, file.root, anchor);
     if (point === null) {
       diagnostics.push(error(
         "source/not-annotatable",
@@ -315,7 +322,7 @@ export function planAnnotations(
       offset: point.offset,
       text: `${comment}\n${point.indent}`,
       order: comment,
-      anchor: anchor.fullName,
+      anchor: address,
       relation: request.relation,
       target: request.to,
       language: file.language,
@@ -325,21 +332,45 @@ export function planAnnotations(
   return { edits, diagnostics };
 }
 
-function fileInsertionPoint(code: string, root: TsNode): { offset: number } {
+function fileInsertionPoint(source: Buffer, root: TsNode): { offset: number } {
   for (let i = 0; i < root.namedChildCount(); i++) {
     const child = root.namedChild(i);
     if (!child || /comment|shebang/.test(child.kind())) continue;
     return { offset: child.startByte() };
   }
-  return { offset: code.length };
+  return { offset: source.length };
 }
 
-function findCommentSpan(code: string, line: number): { start: number; length: number } | null {
-  const lines = code.split("\n");
-  if (line < 1 || line > lines.length) return null;
-  let offset = 0;
-  for (let i = 0; i < line - 1; i++) offset += (lines[i]?.length ?? 0) + 1;
-  return { start: offset, length: (lines[line - 1]?.length ?? 0) + 1 };
+function findCommentSpan(source: Buffer, line: number): { start: number; length: number } | null {
+  if (line < 1) return null;
+  let start = 0;
+  for (let i = 1; i < line; i++) {
+    const newline = source.indexOf(0x0a, start);
+    if (newline === -1) return null;
+    start = newline + 1;
+  }
+  const newline = source.indexOf(0x0a, start);
+  const end = newline === -1 ? source.length : newline + 1;
+  return { start, length: end - start };
+}
+
+/** Remove the whole line for standalone comments and preserve adjacent code. */
+function removalSpan(source: Buffer, link: ReverseLink): { start: number; length: number } | null {
+  const start = link.commentSpan?.startByte;
+  const end = link.commentSpan?.endByte;
+  if (start === undefined || end === undefined) return findCommentSpan(source, link.line);
+
+  const lineStart = start === 0 ? 0 : source.lastIndexOf(0x0a, start - 1) + 1;
+  const newline = source.indexOf(0x0a, end);
+  const lineEnd = newline === -1 ? source.length : newline;
+  const prefix = source.toString("utf8", lineStart, start);
+  const suffix = source.toString("utf8", end, lineEnd);
+  if (prefix.trim() === "" && suffix.trim() === "") {
+    return { start: lineStart, length: lineEnd + (newline === -1 ? 0 : 1) - lineStart };
+  }
+
+  const spacing = suffix.trim() === "" ? /[ \t]*$/.exec(prefix)?.[0].length ?? 0 : 0;
+  return { start: start - spacing, length: end - start + spacing };
 }
 
 /**
@@ -350,12 +381,15 @@ export function applyEdits(code: string, edits: SourceEdit[]): string {
   const ordered = [...edits].sort(
     (a, b) => b.offset - a.offset || a.order.localeCompare(b.order),
   );
-  let result = code;
+  const source = Buffer.from(code);
+  const chunks: Buffer[] = [];
+  let end = source.length;
   for (const edit of ordered) {
-    const end = edit.offset + (edit.removeBytes ?? 0);
-    result = result.slice(0, edit.offset) + edit.text + result.slice(end);
+    chunks.push(source.subarray(edit.offset + (edit.removeBytes ?? 0), end), Buffer.from(edit.text));
+    end = edit.offset;
   }
-  return result;
+  chunks.push(source.subarray(0, end));
+  return Buffer.concat(chunks.reverse()).toString("utf8");
 }
 
 /**
@@ -379,23 +413,21 @@ export function verify(
     return [error("source/verification-failed", "the edit introduced a syntax error")];
   }
 
-  const anchors = extractAnchors(after, language, policy);
   const links = extractReverseLinks(after, language, policy);
   for (const want of expected) {
-    const found = links.find((l) => l.relation === want.relation && l.target === want.target);
+    const matches = links.filter((l) => l.relation === want.relation && l.target === want.target);
+    if (matches.some((link) => (link.enclosingSymbol ?? null) === want.anchor)) continue;
+    const found = matches[0];
     if (found === undefined) {
       return [error(
         "source/verification-failed",
         `the written link ${want.relation}: ${want.target} was not found after writing`,
       )];
     }
-    if ((found.enclosingSymbol ?? null) !== want.anchor) {
-      return [error(
-        "source/verification-failed",
-        `the written link attached to ${found.enclosingSymbol ?? "the file"}, expected ${want.anchor ?? "the file"}`,
-      )];
-    }
+    return [error(
+      "source/verification-failed",
+      `the written link attached to ${found.enclosingSymbol ?? "the file"}, expected ${want.anchor ?? "the file"}`,
+    )];
   }
-  void anchors;
   return [];
 }

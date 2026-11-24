@@ -45,6 +45,13 @@ reverse-link comment is written on the chunk's first line in the embedded
 language's comment style (`#` for r and python). The file as a whole cannot be
 annotated: name a chunk.
 
+**Lean and Julia** support anchors such as `src:Arithmetic.lean#Proof.add_zero_demo`
+for a named Lean theorem and `src:Example.jl#Demo.Δ(Int)` for an overloaded
+long-form Julia function. `loom ls <file-uri>` shows the available addresses.
+Loom can add reverse-link comments inside a multiline Lean `by` proof or a
+Julia function body. Use a forward link from the document for an inline Lean
+proof or a definition with a term body.
+
 On offline or sandboxed setups that lazy download fails, so warm the cache first by naming the languages the repository contains. At least one language is required — there is no default set:
 ```bash
 loom prefetch typescript python r

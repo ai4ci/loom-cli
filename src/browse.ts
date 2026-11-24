@@ -5,7 +5,7 @@ import { LoomError, error } from "./diagnostics.ts";
 import { type Graph } from "./graph.ts";
 import { isInstantiable } from "./model/schema.ts";
 import { classRoot } from "./path-resolution.ts";
-import { type Anchor, detectLang, extractAnchors } from "./source.ts";
+import { type Anchor, anchorAddresses, detectLang, extractAnchors } from "./source.ts";
 import { formatUri, parseUri, type ParsedUri } from "./uri.ts";
 
 /**
@@ -37,12 +37,20 @@ function targetsOf(graph: Graph): Set<string> {
 
 /** Anchors below `prefix`, at most `depth` levels deeper. */
 function descend(anchors: Anchor[], prefix: string, depth: number): Anchor[] {
+  const names = new Set(anchors.map((anchor) => anchor.fullName));
   return anchors.filter((a) => {
-    if (prefix === "") return a.fullName.split(".").length <= depth;
-    if (!a.fullName.startsWith(`${prefix}.`)) return false;
-    const rest = a.fullName.slice(prefix.length + 1);
-    return rest.split(".").length <= depth;
+    if (prefix !== "" && !a.fullName.startsWith(`${prefix}.`)) return false;
+    return anchorDepth(a.fullName, prefix, names) <= depth;
   });
+}
+
+/** Namespaces without their own anchors qualify names without adding levels. */
+function anchorDepth(fullName: string, prefix: string, names: ReadonlySet<string>): number {
+  let depth = 1;
+  for (let dot = fullName.lastIndexOf("."); dot > prefix.length; dot = fullName.lastIndexOf(".", dot - 1)) {
+    if (names.has(fullName.slice(0, dot))) depth++;
+  }
+  return depth;
 }
 
 function listInstances(cfg: Config, graph: Graph, className: string): ListEntry[] {
@@ -89,6 +97,7 @@ function listAnchors(
 
   const code = readFileSync(absolute(cfg, filePath), "utf8");
   const anchors = extractAnchors(code, language, cfg.anchorPolicy);
+  const addresses = anchorAddresses(anchors);
   const prefix = uri.anchor ?? "";
   const linkedTargets = targetsOf(graph);
 
@@ -99,7 +108,7 @@ function listAnchors(
   return descend(anchors, prefix, options.depth ?? 1)
     .filter((a) => options.kinds === undefined || options.kinds.includes(a.kind))
     .map((a) => {
-      const anchorUri = `${uri.scheme}:${uri.path}#${a.fullName}`;
+      const anchorUri = `${uri.scheme}:${uri.path}#${addresses.get(a)}`;
       const entry: ListEntry = {
         uri: anchorUri,
         kind: a.kind,
@@ -223,16 +232,17 @@ function findUriAnchors(
     cfg.anchorPolicy);
   const prefix = uri.anchor ?? "";
   const linkedTargets = targetsOf(graph);
+  const addresses = anchorAddresses(anchors);
+  const names = new Set(anchors.map((anchor) => anchor.fullName));
   const childrenOf = (fullName: string) => anchors.filter((a) =>
     a.fullName.startsWith(`${fullName}.`));
-  const anchorUri = (a: Anchor) => `${uri.scheme}:${uri.path}#${a.fullName}`;
+  const anchorUri = (a: Anchor) => `${uri.scheme}:${uri.path}#${addresses.get(a)}`;
 
   const maxSteps = options.depth ?? Infinity;
   const result: ListEntry[] = [];
   // Breadth-first: top-level anchors before their children, so the top of the
   // tree is always visible regardless of depth.
-  const level = (a: Anchor) =>
-    prefix === "" ? a.fullName.split(".").length : a.fullName.slice(prefix.length + 1).split(".").length;
+  const level = (a: Anchor) => anchorDepth(a.fullName, prefix, names);
   const deepest = Math.max(0, ...anchors.map((a) => level(a)));
   for (let step = 1; step <= Math.min(maxSteps, deepest); step++) {
     for (const a of anchors) {
@@ -240,7 +250,7 @@ function findUriAnchors(
       if (prefix !== "" && !a.fullName.startsWith(`${prefix}.`)) continue;
       if (options.kinds !== undefined && !options.kinds.includes(a.kind)) continue;
       result.push({
-        uri: `${uri.scheme}:${uri.path}#${a.fullName}`,
+        uri: anchorUri(a),
         kind: a.kind,
         line: a.line,
         children: childrenOf(a.fullName).length,
@@ -298,11 +308,13 @@ function findDirectory(
       detectLang(entry.name)!,
       cfg.anchorPolicy,
     );
+    const addresses = anchorAddresses(anchors);
+    const names = new Set(anchors.map((anchor) => anchor.fullName));
     const linkedTargets = targetsOf(graph);
     for (const a of anchors) {
-      if (a.fullName.split(".").length > steps) continue;
+      if (anchorDepth(a.fullName, "", names) > steps) continue;
       if (options.kinds !== undefined && !options.kinds.includes(a.kind)) continue;
-      const anchorUri = `${fileUri}#${a.fullName}`;
+      const anchorUri = `${fileUri}#${addresses.get(a)}`;
       out.push({
         uri: anchorUri,
         kind: a.kind,
@@ -347,6 +359,7 @@ export function locateLine(cfg: Config, roots: import("./path-resolution.ts").Cl
 
   const code = readFileSync(full, "utf8");
   const anchors = extractAnchors(code, language, cfg.anchorPolicy);
+  const addresses = anchorAddresses(anchors);
   const fileUri = formatUri({ scheme: uri.scheme, path: uri.path });
 
   const containing = anchors
@@ -355,7 +368,7 @@ export function locateLine(cfg: Config, roots: import("./path-resolution.ts").Cl
 
   const innermost = containing[0];
   const ancestors = containing.slice(1).map((a) => ({
-    uri: `${fileUri}#${a.fullName}`,
+    uri: `${fileUri}#${addresses.get(a)}`,
     kind: a.kind,
   }));
   ancestors.push({ uri: fileUri, kind: "File" });
@@ -364,7 +377,7 @@ export function locateLine(cfg: Config, roots: import("./path-resolution.ts").Cl
     path: relative,
     line,
     anchor: innermost === undefined ? null : {
-      uri: `${fileUri}#${innermost.fullName}`,
+      uri: `${fileUri}#${addresses.get(innermost)}`,
       kind: innermost.kind,
       line: innermost.line,
       span: {
