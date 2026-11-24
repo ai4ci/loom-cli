@@ -100,6 +100,12 @@ are ignored, not validated — an unknown word in a human comment is
 evidence of nothing. A permitted relation with a target that has no
 instance file is still `source/dangling-reverse-link`.
 
+Graph validation and changeset dry runs use Git’s tracked and unignored
+paths for reverse-link discovery. This respects `.gitignore` rules in
+subdirectories and prunes a directory before visiting it when it contains
+no eligible paths. Tracked files stay eligible even when an ignore rule
+matches them. Outside a Git worktree, Loom walks the configured source roots.
+
 Each source file is attributed to its **most-specific src-family class**:
 every class inheriting from `src` declares a root, and the file belongs to
 the class whose root is the longest prefix of its path. This matters when a

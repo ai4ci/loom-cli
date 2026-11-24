@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { absolute, type Config } from "./config.ts";
@@ -398,13 +399,13 @@ export function validateGraph(graph: Graph): Diagnostic[] {
   // (longest matching root), so a nested subclass prefix (coretest under
   // test under src) owns its files even though ancestor roots overlap.
   const srcSchemes = [...schema.classes.keys()].filter((n) => isSubclassOf(schema, n, "src"));
+  const sourceRoots = new Set(srcSchemes.map((scheme) => classRoot(graph.roots, scheme)));
+  sourceRoots.delete("");
+  const visible = gitSourcePaths(cfg, sourceRoots);
   const visited = new Set<string>();
-  for (const scheme of srcSchemes) {
-    const root = classRoot(graph.roots, scheme);
-    if (root === "") continue;
-    const absRoot = absolute(cfg, root);
-    if (!existsSync(absRoot)) continue;
-    scanSourceTree(cfg, absRoot, graph.pending, (rel, lang, code) => {
+  for (const root of sourceRoots) {
+    if (!existsSync(absolute(cfg, root))) continue;
+    scanSourceTree(cfg, root, visible, (rel, lang) => {
       if (visited.has(rel)) return;
       visited.add(rel);
       // Most specific src-family class whose root contains this file.
@@ -421,6 +422,7 @@ export function validateGraph(graph: Graph): Diagnostic[] {
       }
       if (owner === null) return;
       const name: string = owner;
+      const code = graph.pending?.get(rel) ?? readFileSync(absolute(cfg, rel), "utf8");
       // Only a word the model actually permits from this class is a link;
       // anything else is ordinary human prose ("TODO:", "NOTE:", "see:") and
       // must be ignored, not validated.
@@ -442,21 +444,50 @@ export function validateGraph(graph: Graph): Diagnostic[] {
   return found;
 }
 
+interface SourcePaths {
+  files: Set<string>;
+  directories: Set<string>;
+}
+
+/** Ask Git for tracked and unignored files, retaining only their ancestor directories. */
+function gitSourcePaths(cfg: Config, roots: ReadonlySet<string>): SourcePaths | undefined {
+  if (roots.size === 0) return undefined;
+  const result = spawnSync("git", [
+    "--literal-pathspecs", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...roots,
+  ], { cwd: cfg.repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 32 * 1024 * 1024 });
+  // An overflowing list must not silently trigger the unrestricted fallback.
+  if (result.error && "code" in result.error && result.error.code === "ENOBUFS") throw result.error;
+  if (result.status !== 0) return undefined;
+
+  const files = new Set<string>();
+  const directories = new Set<string>();
+  for (const file of result.stdout.split("\0")) {
+    // Git can report an embedded repository as a single directory entry.
+    if (file === "" || file.endsWith("/")) continue;
+    files.add(file);
+    let directory = path.posix.dirname(file);
+    while (directory !== "." && !directories.has(directory)) {
+      directories.add(directory);
+      directory = path.posix.dirname(directory);
+    }
+  }
+  return { files, directories };
+}
+
 function scanSourceTree(
   cfg: Config,
   dir: string,
-  pending: Map<string, string> | undefined,
-  visit: (repoRelative: string, lang: string, code: string) => void,
+  visible: SourcePaths | undefined,
+  visit: (repoRelative: string, lang: string) => void,
 ): void {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) scanSourceTree(cfg, full, pending, visit);
-    else if (entry.isFile()) {
-      const lang = detectLang(full);
+  if (visible !== undefined && !visible.directories.has(dir)) return;
+  for (const entry of readdirSync(absolute(cfg, dir), { withFileTypes: true })) {
+    const rel = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) scanSourceTree(cfg, rel, visible, visit);
+    else if (entry.isFile() && (visible === undefined || visible.files.has(rel))) {
+      const lang = detectLang(absolute(cfg, rel));
       if (!lang) continue;
-      const rel = path.relative(cfg.repoRoot, full).split(path.sep).join("/");
-      const code = pending?.get(rel) ?? readFileSync(full, "utf8");
-      visit(rel, lang, code);
+      visit(rel, lang);
     }
   }
 }
