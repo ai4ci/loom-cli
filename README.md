@@ -180,7 +180,9 @@ loom --version    # versions will update on npm run build
 
 ## Releases
 
-Releases use `npm version` to push to github and stage to npm.
+Releases use `npm version` to push the version commit and tag to GitHub.
+The release workflow stages the package on npm when a `vMAJOR.MINOR.0` tag
+is pushed and its commit is in `main`'s history.
 All tests must be working and no type check issues before the version can be
 incremented.
 

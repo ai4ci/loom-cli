@@ -2,14 +2,10 @@ name: Release CI
 
 on:
   push:
-    branches:
-      - main
     tags:
       - 'v[0-9]+.[0-9]+.0'
 
-# --- CONCURRENCY LOCK ---
-# Groups runs by the branch/ref. If multiple tags are pushed,
-# older active jobs on the same branch are instantly cancelled.
+# Group runs for the same release tag.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref_name }}
   cancel-in-progress: true
@@ -22,24 +18,45 @@ jobs:
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check release tag is on main
+        id: release
+        shell: bash
+        run: |
+          if git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo 'eligible=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then
+              exit "$status"
+            fi
+            echo 'Skipping npm staging because the tagged commit is outside main history.'
+          fi
 
       - name: Setup node
+        if: steps.release.outputs.eligible == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
       - name: Upgrade npm to latest (Requires npm >= 11.15.0)
+        if: steps.release.outputs.eligible == 'true'
         # Ubuntu runners default to older global npm versions. This forces the upgrade.
         run: npm install -g npm@latest
 
       - name: Install Project Dependencies
+        if: steps.release.outputs.eligible == 'true'
         run: npm ci
 
       - name: Run Build Script (TSC Compilation)
+        if: steps.release.outputs.eligible == 'true'
         run: npm run build
 
       - name: Stage the package
+        if: steps.release.outputs.eligible == 'true'
         run: npm stage publish
         env:
             NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
